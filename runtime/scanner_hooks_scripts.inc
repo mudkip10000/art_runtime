@@ -788,15 +788,20 @@ void ForceStepOutVoidCaller(Thread* self) REQUIRES_SHARED(Locks::mutator_lock_) 
         : StackVisitor(t, nullptr, StackWalkKind::kIncludeInlinedFrames) {}
     bool VisitFrame() override REQUIRES_SHARED(Locks::mutator_lock_) {
       ArtMethod* m = GetMethod();
-      if (m == nullptr) {
-        return true;  // transition / runtime frame; keep walking
+      // Runtime/callee-save frames carry a non-null ArtMethod with no declaring class, so reading
+      // their shorty below would deref a null mirror::Class at offset 0x10. Skip them, along with
+      // nullptr transition frames, to reach the real managed caller.
+      if (m == nullptr || m->IsRuntimeMethod()) {
+        return true;
       }
       if (depth_ == 0) {
         depth_ = 1;  // frame 0 is the ctor itself
         return true;
       }
       caller = m;
-      caller_returns_void = (m->GetShorty() != nullptr && m->GetShorty()[0] == 'V');
+      // GetShorty is unsafe on a proxy method (no dex-backed shorty); treat such a caller as non-void
+      const char* shorty = m->IsProxyMethod() ? nullptr : m->GetShorty();
+      caller_returns_void = (shorty != nullptr && shorty[0] == 'V');
       caller_sf = GetCurrentShadowFrame();  // non-null only for an interpreted caller
       return false;  // stop at the caller
     }
