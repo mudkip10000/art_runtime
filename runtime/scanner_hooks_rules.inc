@@ -110,8 +110,10 @@ const char* const kRootPaths[] = {
 
 #define ARR(a) (a), static_cast<int>(sizeof(a) / sizeof((a)[0]))
 
-const char kFingerprint[] =
-    "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys";
+// single source of truth for the full build fingerprint; a macro (not a const char[]) so the
+// getprop dump in scanner_hooks_scripts.inc can splice it by adjacent-literal concatenation
+#define RASP_FINGERPRINT_LIT "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"
+const char kFingerprint[] = RASP_FINGERPRINT_LIT;
 
 // java.util.Collections.EMPTY_LIST - the object kConstEmptyList rules force-return (resolved once
 // at install by ResolveEmptyList).
@@ -199,6 +201,13 @@ const char* const kGooglePackages[] = {"com.android.vending", "com.google.androi
 
 // The rule table. Member names match exactly; add one row per name or overload. A row with
 // is_field set spoofs a static field; otherwise it intercepts a method.
+//
+// Force-return / force-void rows apply to every caller in the process, not only RASP code, because
+// the entry hook cannot tell callers apart. A benign framework caller that a global fake would break
+// needs an explicit exemption (see CalledFromWaitForDebugger in scanner_hooks.cc, for
+// Debug.isDebuggerConnected invoked via Debug.waitForDebugger); copy that pattern if another appears.
+// SSL bypass rows deliberately cover every implementor, and the spoofed property / Build values are
+// meant to be globally consistent.
 #define RASP RuleCategory::kRaspBypass
 #define SSLB RuleCategory::kSslBypass
 #define PKG RuleCategory::kPackageManipulation

@@ -122,12 +122,12 @@ const char* SeccompSyscallName(int nr) {
 
 std::atomic<int> g_seccomp_notify_fd{-1};
 
-// /proc files pre-opened before the filter goes up, so the supervisor can re-read the real content
-// with lseek+read (neither is trapped) instead of openat (which is, and would deadlock the supervisor
-// against its own notification). procfs regenerates the content on lseek-to-0 + read.
-int g_proc_maps_fd = -1;
-int g_proc_smaps_fd = -1;
-int g_proc_status_fd = -1;
+// pre-opened read-only fds for the canonical sanitized-/proc set (kRedirectPaths, shared with the
+// native layer); the supervisor re-reads each via lseek+read and runs SanitizeContent; -1 where the
+// open failed (fail-safe: serve real content). indexed 1:1 with kRedirectPaths. InstallSeccompTracer
+// resets every slot to the -1 sentinel before use (this zero-initializes to 0, a valid fd)
+constexpr size_t kRedirectPathCount = sizeof(kRedirectPaths) / sizeof(kRedirectPaths[0]);
+int g_sanitized_proc_fds[kRedirectPathCount];
 
 bool ReadWholeFileFromFd(int fd, std::string* out) {
   out->clear();
@@ -188,33 +188,34 @@ const PropSpoofTarget kPropSpoofTargets[] = {
     {"ro.boot.serialno", "2A101FDH20001X"},
     // product model / name / device, across every partition namespace (all stock-emulator sdk_gphone64_arm64/generic)
     {"ro.product.model", "pixel"},
-    {"ro.product.name", "pixel"},
+    {"ro.product.name", kFakeHardware},
     {"ro.product.device", "pixel"},
     {"ro.product.odm.model", "pixel"},
-    {"ro.product.odm.name", "pixel"},
+    {"ro.product.odm.name", kFakeHardware},
     {"ro.product.product.model", "pixel"},
-    {"ro.product.product.name", "pixel"},
+    {"ro.product.product.name", kFakeHardware},
     {"ro.product.system.device", "pixel"},
     {"ro.product.system_dlkm.model", "pixel"},
-    {"ro.product.system_dlkm.name", "pixel"},
+    {"ro.product.system_dlkm.name", kFakeHardware},
     {"ro.product.system_ext.model", "pixel"},
-    {"ro.product.system_ext.name", "pixel"},
+    {"ro.product.system_ext.name", kFakeHardware},
     {"ro.product.vendor.model", "pixel"},
-    {"ro.product.vendor.name", "pixel"},
+    {"ro.product.vendor.name", kFakeHardware},
     {"ro.product.vendor_dlkm.model", "pixel"},
-    {"ro.product.vendor_dlkm.name", "pixel"},
-    // build descriptors: flavor/product/description/display plus the fingerprint in every partition copy (kept identical to kFingerprint so managed Build.FINGERPRINT and the native props agree)
+    {"ro.product.vendor_dlkm.name", kFakeHardware},
+    // build descriptors: flavor/product/description/display
+    // fingerprint copies share RASP_FINGERPRINT_LIT so they match managed Build.FINGERPRINT
     {"ro.build.flavor", "exynos2100-user"},
     {"ro.build.product", "exynos2100"},
     {"ro.build.description", "exynos2100-user 14 UP1A.231005.007 10000000 release-keys"},
     {"ro.build.display.id", "UP1A.231005.007"},
-    {"ro.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.odm.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.product.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.system.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.system_ext.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.vendor.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
-    {"ro.bootimage.build.fingerprint", "google/exynos2100/pixel:14/UP1A.231005.007/10000000:user/release-keys"},
+    {"ro.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.odm.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.product.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.system.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.system_ext.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.vendor.build.fingerprint", RASP_FINGERPRINT_LIT},
+    {"ro.bootimage.build.fingerprint", RASP_FINGERPRINT_LIT},
 };
 
 // One /proc/self/maps row, keeping the pathname: we need it to open the context file backing a prop_info for the COW remap, and the [start,end) to match a prop_info to its mapping and bound-check the patch
@@ -391,16 +392,14 @@ void ApplyPropSpoof() {
   }
 }
 
-// For an openat we serve a sanitized copy of, returns the matching pre-opened fd, else -1.
+// For an openat we serve a sanitized copy of, returns the matching pre-opened fd, else -1. Exact
+// match against the canonical list (unlike the native layer's prefix match), so smaps_rollup and
+// other extensions fall through to the real file rather than a same-prefix sanitizer.
 int SeccompRedirectFdFor(const char* path) {
-  if (std::strcmp(path, "/proc/self/maps") == 0) {
-    return g_proc_maps_fd;
-  }
-  if (std::strcmp(path, "/proc/self/smaps") == 0) {
-    return g_proc_smaps_fd;
-  }
-  if (std::strcmp(path, "/proc/self/status") == 0) {
-    return g_proc_status_fd;
+  for (size_t i = 0; i < kRedirectPathCount; ++i) {
+    if (std::strcmp(path, kRedirectPaths[i]) == 0) {
+      return g_sanitized_proc_fds[i];
+    }
   }
   return -1;
 }
@@ -436,9 +435,10 @@ bool SeccompNotifSend(int fd, struct seccomp_notif_resp* resp) {
 // high-volume reads (e.g. a self-integrity hash over its apk/.so) from milliseconds to many seconds,
 // which trips timing-based tamper checks.
 constexpr int kSupervisorThreads = 24;
-// Serializes reads of the shared pre-opened sanitized fds (status, maps, smaps): ReadWholeFileFromFd
-// uses lseek+read, so parallel supervisors must not read one at the same time. Only these redirected
-// opens take this path (every other open continues without a redirect), so contention stays low.
+// Serializes reads of the shared pre-opened sanitized fds (g_sanitized_proc_fds, the kRedirectPaths
+// set): ReadWholeFileFromFd uses lseek+read, so parallel supervisors must not read one at the same
+// time. Only these redirected opens take this path (every other open continues without a redirect),
+// so contention stays low.
 pthread_mutex_t g_status_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void* SeccompSupervisor(void* /*arg*/) {
@@ -479,11 +479,16 @@ void* SeccompSupervisor(void* /*arg*/) {
     // Spoof mode: for syshook, serve a sanitized copy of the sensitive /proc files and make emulator/root artifacts disappear, and continue everything else. ADDFD with _SEND completes the notification itself, so in that one branch we must not also NOTIF_SEND.
     bool answered = false;
     if (g_cat_syshook) {
-      bool is_openat = false;
+      // openat2(dirfd, pathname, how, size) keeps the path in args[1] just like openat, so the
+      // path read above already covers it and only the syscall-number gate widens
+      bool is_open = false;
 #ifdef __NR_openat
-      is_openat = (nr == __NR_openat);
+      is_open = is_open || (nr == __NR_openat);
 #endif
-      int rfd = is_openat ? SeccompRedirectFdFor(path) : -1;
+#ifdef __NR_openat2
+      is_open = is_open || (nr == __NR_openat2);
+#endif
+      int rfd = is_open ? SeccompRedirectFdFor(path) : -1;
       if (rfd >= 0) {
         std::string real;
         std::string san;
@@ -559,6 +564,11 @@ void SeccompAddTrap(std::vector<struct sock_filter>* prog, uint32_t nr) {
 // Installs the user-notify filter in this (target) process and starts the supervisor. Fail-safe: any
 // failure logs and returns, leaving the process untraced rather than broken.
 void InstallSeccompTracer() {
+  // Fail-safe sentinel: a namespace-scope array zero-initializes to 0 (a valid fd), so set every
+  // slot to -1 before any gating runs, for syshook and propspoof alike
+  for (size_t i = 0; i < kRedirectPathCount; ++i) {
+    g_sanitized_proc_fds[i] = -1;
+  }
   if (g_verbose) {
     // Also pre-warms the logd connection before the filter, so the supervisor's own logging never has
     // to open the socket (which would trap) while servicing a notification.
@@ -566,9 +576,9 @@ void InstallSeccompTracer() {
   }
   // Pre-open the files the spoofer serves sanitized, while openat still works (it is about to be trapped); the supervisor re-reads these with lseek+read, which is never trapped.
   if (g_cat_syshook) {
-    g_proc_maps_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    g_proc_smaps_fd = open("/proc/self/smaps", O_RDONLY | O_CLOEXEC);
-    g_proc_status_fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    for (size_t i = 0; i < kRedirectPathCount; ++i) {
+      g_sanitized_proc_fds[i] = open(kRedirectPaths[i], O_RDONLY | O_CLOEXEC);
+    }
   }
   if (g_cat_propspoof) {
     ApplyPropSpoof();  // remap the inherited property-context mappings COW-private and patch the emulator props in place, while mmap still works
@@ -594,9 +604,12 @@ void InstallSeccompTracer() {
 #endif
   // Deliberately NOT trapping newfstatat/statx: they fire on every file stat during class loading, so
   // trapping them routes thousands of calls through the supervisor and slows the process enough for a
-  // RASP timing check to notice (intermittently). We only redirect openat and deny via openat/access,
-  // and the paths we deny that actually exist (the qemu property contexts) are probed with
-  // faccessat/openat, not stat - so dropping the stat traps costs no coverage.
+  // RASP timing check to notice (intermittently). We only redirect openat/openat2 and deny via
+  // openat/faccessat, and the paths we deny that actually exist (the qemu property contexts) are probed
+  // with faccessat/openat, not stat - so dropping the stat traps costs no coverage. Sensitive /proc
+  // content is revealed only by reading the file, and the native layer likewise gates only the open
+  // family (open/openat/fopen/access), never stat; trapping stat would add a per-class-load timing
+  // tell for zero added coverage.
   prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
   struct sock_fprog fprog {
     static_cast<unsigned short>(prog.size()), prog.data()

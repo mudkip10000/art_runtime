@@ -55,6 +55,7 @@ const NativePropSpoof kNativePropSpoofs[] = {
     {"ro.product.manufacturer", "google"},
     {"ro.product.device", "pixel"},
     {"ro.product.model", "pixel"},
+    {"ro.product.name", kFakeHardware},
 };
 
 // Returns the spoofed value for `name`, or nullptr to pass through. Exact match only (the probes use
@@ -89,8 +90,8 @@ const char* const kDebugPortHex[] = {":15B3", ":13AD", ":69A2", ":69A3", ":69A4"
 // files.
 const char* const kRedirectPaths[] = {
     "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6",
-    "/proc/cpuinfo", "/proc/self/maps", "/proc/mounts",
-    "/proc/self/mountinfo", "/proc/ioports",
+    "/proc/cpuinfo", "/proc/self/maps", "/proc/self/smaps", "/proc/self/status",
+    "/proc/mounts", "/proc/self/mountinfo", "/proc/ioports",
 };
 
 // Paths an access()/open() of which is forced to fail (ENOENT): common root / hook artifacts a

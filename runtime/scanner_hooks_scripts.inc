@@ -260,7 +260,9 @@ ObjPtr<mirror::Object> BuildPackageInfo(Thread* self, const char* package_name,
       }
     }
   }
-  // applicationInfo for the fake Google package (best-effort)
+  // Populated for integrity/signature probes - PackageInfo: signatures, signingInfo, packageName,
+  // versionCode; fake ApplicationInfo: packageName, flags, enabled. sourceDir/uid and the rest stay
+  // default; fabricating them risks detectable inconsistencies.
   if (google_app_info) {
     // versionCode: a 0 default makes version-gated callers take legacy paths (see kFakeGoogleVersionCode)
     ArtField* f_vc = pi_class->FindDeclaredInstanceField(kPkgVersionCodeField, "I");
@@ -269,20 +271,35 @@ ObjPtr<mirror::Object> BuildPackageInfo(Thread* self, const char* package_name,
     }
     Handle<mirror::Class> ai_class(hs.NewHandle(ResolveSystemClass(self, kApplicationInfoDescriptor)));
     if (ai_class != nullptr) {
-      ObjPtr<mirror::Object> ai = ai_class->AllocObject(self);
+      // held in a handle: the packageName String alloc below can move-GC and relocate it
+      Handle<mirror::Object> ai(hs.NewHandle(ai_class->AllocObject(self)));
       if (ai != nullptr) {
         ArtField* f_flags = ai_class->FindDeclaredInstanceField(kAppInfoFlagsField, "I");
         if (f_flags != nullptr) {
-          f_flags->SetInt<false>(ai, kFakeGoogleAppInfoFlags);
+          f_flags->SetInt<false>(ai.Get(), kFakeGoogleAppInfoFlags);
         }
         ArtField* f_enabled = ai_class->FindDeclaredInstanceField(kAppInfoEnabledField, "Z");
         if (f_enabled != nullptr) {
-          f_enabled->SetBoolean<false>(ai, 1);
+          f_enabled->SetBoolean<false>(ai.Get(), 1);
+        }
+        // packageName: same queried package as PackageInfo.packageName, so the two never disagree.
+        // ApplicationInfo inherits packageName from PackageItemInfo rather than declaring it, so the
+        // lookup must walk the hierarchy; a declared-only search would miss it and silently no-op.
+        if (package_name != nullptr) {
+          ArtField* f_pn = ai_class->FindInstanceField(kPkgPackageNameField, kStringDescriptor);
+          if (f_pn != nullptr) {
+            ObjPtr<mirror::String> ai_name = mirror::String::AllocFromModifiedUtf8(self, package_name);
+            if (ai_name != nullptr) {
+              f_pn->SetObject<false>(ai.Get(), ai_name);
+            } else {
+              self->ClearException();
+            }
+          }
         }
         ArtField* f_ai =
             pi_class->FindDeclaredInstanceField(kPkgApplicationInfoField, kApplicationInfoDescriptor);
         if (f_ai != nullptr) {
-          f_ai->SetObject<false>(pi.Get(), ai);
+          f_ai->SetObject<false>(pi.Get(), ai.Get());
         }
       } else {
         self->ClearException();
@@ -321,7 +338,7 @@ constexpr const char* kFakeGetpropOutput =
     "ro.product.model=pixel\n"
     "ro.product.name=exynos2100\n"
     "ro.hardware=exynos2100\n"
-    "ro.build.fingerprint=google/exynos2100/pixel:14/google/google:user/release-keys\n"
+    "ro.build.fingerprint=" RASP_FINGERPRINT_LIT "\n"
     "sys.usb.state=mtp\n"
     "sys.usb.config=mtp\n";
 
@@ -635,6 +652,12 @@ CallbackReturnResult RunCallbackReturn(Thread* self, const Rule* rule, ShadowFra
     case kCbFakeGooglePackageInfo: {
       // getPackageInfo("com.android.vending"/gms, ...): return a fabricated Google PackageInfo built
       // off the embedded Google platform signing cert.
+      // packageName must echo the queried package (arg0, already matched to kGooglePackages) so a gms
+      // query does not come back naming vending. Read it into a native string before any managed
+      // allocation (ToModifiedUtf8 copies, so no ObjPtr is held across a GC safepoint).
+      ObjPtr<mirror::String> requested = GetStringArg(sf, method, 0);
+      std::string requested_pkg = (requested != nullptr) ? requested->ToModifiedUtf8()
+                                                         : std::string(kFakeGooglePackageName);
       std::vector<std::vector<uint8_t>> certs;
       certs.emplace_back(kGoogleCertDer, kGoogleCertDer + kGoogleCertDerLen);
       StackHandleScope<1> hs(self);
@@ -642,7 +665,7 @@ CallbackReturnResult RunCallbackReturn(Thread* self, const Rule* rule, ShadowFra
       if (sigs == nullptr) {
         return fail;
       }
-      ObjPtr<mirror::Object> pkg = BuildPackageInfo(self, kFakeGooglePackageName, sigs,
+      ObjPtr<mirror::Object> pkg = BuildPackageInfo(self, requested_pkg.c_str(), sigs,
                                                     /*with_signing_info=*/true,
                                                     /*google_app_info=*/true);
       if (pkg == nullptr) {

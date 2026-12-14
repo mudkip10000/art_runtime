@@ -7,6 +7,7 @@
 
 #include "scanner_hooks.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -208,7 +209,12 @@ constexpr int kNoArg = -1;
 // global refs created in DoInstall().
 std::unordered_map<const char*, jobject> g_interned;  // GUARDED_BY(g_lock)
 
-// Resolved method -> rules that target it. Written at ClassPrepare, read at MethodEntered.
+// Resolved method -> rules that target it. Written at the install sweep (SweepLoadedClasses ->
+// ProcessClass -> ApplyMethodRule) and at ClassPrepare, read at MethodEntered.
+// Keyed by raw ArtMethod* and never evicted. match_subtypes rules also key app-loaded implementor
+// methods, so this relies on the target app's class loaders living for the whole process; a reclaimed
+// ClassLoader could recycle an ArtMethod* and alias a stale entry. Add unload-driven eviction before
+// using these rules with unloadable loaders.
 std::unordered_map<ArtMethod*, std::vector<const Rule*>> g_method_rules;  // GUARDED_BY(g_lock)
 std::mutex g_lock;
 
@@ -262,6 +268,13 @@ bool CategoryEnabled(RuleCategory c) {
 bool AnyCategoryEnabled() {
   return g_cat_rasp || g_cat_ssl || g_cat_pkg || g_cat_secure || g_cat_debugger || g_cat_native ||
          g_cat_syshook || g_cat_propspoof;
+}
+
+// Managed instrumentation (method-entry/exit listener, class-load callback, per-method deopt) is
+// needed only for the managed rule categories; a native/syshook/propspoof-only process must not pay
+// the per-method-entry cost of installing it.
+bool AnyManagedCategoryEnabled() {
+  return g_cat_rasp || g_cat_ssl || g_cat_pkg || g_cat_secure || g_cat_debugger;
 }
 
 // Per-thread pending forced returns: MethodEntered pushes, NonStandardExitPopped consumes. The
@@ -747,6 +760,9 @@ bool ClassMatchesRule(ObjPtr<mirror::Class> klass, const char* descriptor, const
 // force-pop return substitution works). Same shape as the JVMTI limited-deopt path: enter a
 // suspended state, then a GC-critical section + suspend-all to get the exclusive mutator lock that
 // Instrumentation::Deoptimize requires. Call only when NOT already under a suspend-all.
+// These deopts are process-lifetime and never reverted, so there is no per-client refcount; if a
+// second limited-deopt client (e.g. a JVMTI agent) ever shared this runtime, revisit, because ART's
+// deopt state is global.
 void DeoptimizeMethodStandalone(ArtMethod* method) REQUIRES_SHARED(Locks::mutator_lock_) {
   Thread* self = Thread::Current();
   ScopedThreadSuspension sts(self, ThreadState::kSuspended);
@@ -759,6 +775,10 @@ void DeoptimizeMethodStandalone(ArtMethod* method) REQUIRES_SHARED(Locks::mutato
   }
 }
 
+// Interception is per declared method on each matched class. match_subtypes rules reach implementors
+// and overrides; inherited or interface-default methods not declared on a matched class are not
+// intercepted, and exact-match rules touch only the named class. A hooked method inlined into a
+// compiled caller also fires no entry event.
 void ApplyMethodRule(Handle<mirror::Class> klass, const Rule* rule)
     REQUIRES_SHARED(Locks::mutator_lock_) {
   for (ArtMethod& method : klass->GetMethods(kRuntimePointerSize)) {
@@ -781,6 +801,9 @@ void ApplyMethodRule(Handle<mirror::Class> klass, const Rule* rule)
     {
       std::lock_guard<std::mutex> guard(g_lock);
       auto& rules = g_method_rules[&method];
+      if (std::find(rules.begin(), rules.end(), rule) != rules.end()) {
+        continue;  // swept and ClassPrepared in the startup window - do not double-apply
+      }
       needs_deopt = rules.empty();
       rules.push_back(rule);
     }
@@ -934,45 +957,63 @@ void DoInstall() REQUIRES_SHARED(Locks::mutator_lock_) {
   Runtime* runtime = Runtime::Current();
   Thread* self = Thread::Current();
 
-  // Forcing an early return from an entry hook requires non-standard exits to be enabled
-  // process-wide; the interpreter DCHECKs Runtime::AreNonStandardExitsEnabled() on that path.
-  runtime->SetNonStandardExitsEnabled();
-
-  // Intern String constants / resolve EMPTY_LIST (needs a Runnable thread to allocate - we have it).
-  InternStrings(self);
-  ResolveEmptyList(self);
-  ResolveWaitForDebugger(self);
-
-  // Sweep already-loaded classes (zygote-preloaded framework classes never get a ClassPrepare
-  // callback): sets spoofed fields and records method->rule mappings, queuing the matched methods
-  // into g_pending_deopt (g_installing == true) rather than deoptimizing each inline.
-  g_installing.store(true);
-  SweepLoadedClasses(self);
-  g_installing.store(false);
-
-  // Register the class-load callback + the instrumentation listener, and deoptimize exactly the
-  // matched methods (JVMTI-style per-method deopt - NOT the whole process). All require the
-  // exclusive mutator lock, so run them under one suspend-all; drop to kSuspended first since we
-  // enter here Runnable.
+  // Read by the verbose log below; hoisted before the managed guard so a native/syshook/propspoof-
+  // only install (managed block skipped) still logs deopted=0
   size_t deopted = 0;
-  {
-    ScopedThreadSuspension sts(self, ThreadState::kSuspended);
-    gc::ScopedGCCriticalSection gcs(self, gc::kGcCauseInstrumentation,
-                                    gc::kCollectorTypeInstrumentation);
-    ScopedSuspendAll ssa("scanner hooks install");
-    runtime->GetRuntimeCallbacks()->AddClassLoadCallback(GetClassCallback());
-    instrumentation::Instrumentation* instr = runtime->GetInstrumentation();
-    instr->AddListener(GetListener(),
-                       instrumentation::Instrumentation::kMethodEntered |
-                           instrumentation::Instrumentation::kMethodExited);
-    std::lock_guard<std::mutex> guard(g_lock);
-    for (ArtMethod* m : g_pending_deopt) {
-      if (!instr->IsDeoptimized(m)) {  // guard: Deoptimize aborts if already deoptimized
-        instr->Deoptimize(m);
-      }
+
+  // Managed engine set up only when a managed rule category is enabled (see AnyManagedCategoryEnabled)
+  if (AnyManagedCategoryEnabled()) {
+    // Forcing an early return from an entry hook requires non-standard exits to be enabled
+    // process-wide; the interpreter DCHECKs Runtime::AreNonStandardExitsEnabled() on that path.
+    runtime->SetNonStandardExitsEnabled();
+
+    // Intern String constants / resolve EMPTY_LIST (needs a Runnable thread to allocate - we have it)
+    InternStrings(self);
+    ResolveEmptyList(self);
+    ResolveWaitForDebugger(self);
+
+    // Register the class-load callback BEFORE the sweep so a class loaded by another live thread
+    // during the sweep window is still caught (by ClassPrepare); for a class seen by both the sweep
+    // and ClassPrepare the dedup in ApplyMethodRule drops the duplicate method rules and ApplyFieldRule
+    // idempotently re-applies the field spoofs. AddClassLoadCallback requires the
+    // exclusive mutator lock, so take a suspend-all just for it; the sweep itself must stay outside a
+    // suspend-all because ProcessClass allocates (field strings / global refs).
+    {
+      ScopedThreadSuspension sts(self, ThreadState::kSuspended);
+      gc::ScopedGCCriticalSection gcs(self, gc::kGcCauseInstrumentation,
+                                      gc::kCollectorTypeInstrumentation);
+      ScopedSuspendAll ssa("scanner class-load callback");
+      runtime->GetRuntimeCallbacks()->AddClassLoadCallback(GetClassCallback());
     }
-    deopted = g_pending_deopt.size();
-    g_pending_deopt.clear();
+
+    // Sweep already-loaded classes (zygote-preloaded framework classes never get a ClassPrepare
+    // callback): sets spoofed fields and records method->rule mappings, queuing the matched methods
+    // into g_pending_deopt (g_installing == true) rather than deoptimizing each inline.
+    g_installing.store(true);
+    SweepLoadedClasses(self);
+    g_installing.store(false);
+
+    // Add the instrumentation listener and deoptimize exactly the matched methods (JVMTI-style
+    // per-method deopt - NOT the whole process). Both require the exclusive mutator lock, so run them
+    // under one suspend-all; drop to kSuspended first since we enter here Runnable.
+    {
+      ScopedThreadSuspension sts(self, ThreadState::kSuspended);
+      gc::ScopedGCCriticalSection gcs(self, gc::kGcCauseInstrumentation,
+                                      gc::kCollectorTypeInstrumentation);
+      ScopedSuspendAll ssa("scanner hooks install");
+      instrumentation::Instrumentation* instr = runtime->GetInstrumentation();
+      instr->AddListener(GetListener(),
+                         instrumentation::Instrumentation::kMethodEntered |
+                             instrumentation::Instrumentation::kMethodExited);
+      std::lock_guard<std::mutex> guard(g_lock);
+      for (ArtMethod* m : g_pending_deopt) {
+        if (!instr->IsDeoptimized(m)) {  // guard: Deoptimize aborts if already deoptimized
+          instr->Deoptimize(m);
+          ++deopted;
+        }
+      }
+      g_pending_deopt.clear();
+    }
   }
 
   // Install the native interception layer (libc property/file reads) if enabled. Pure native GOT
